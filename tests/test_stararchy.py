@@ -132,6 +132,11 @@ class WineSettings(unittest.TestCase):
             self.assertEqual(sa.launch_env({"smooth_motion": False, "wayland": False})["DISPLAY"], ":0")
             self.assertNotIn("DISPLAY", sa.launch_env({"smooth_motion": False, "wayland": True}))
 
+    def test_game_asks_for_fullscreen_itself_under_wayland(self):
+        self.assertIn("fullscreen = true", sa.game_rule(False))
+        self.assertNotIn("fullscreen", sa.game_rule(True))
+        self.assertIn("float = true", sa.game_rule(True))
+
     def test_wayland_is_the_default(self):
         with unittest.mock.patch.object(sa, "CONFIG", Path("/nonexistent/config.toml")):
             self.assertIs(sa.load_config()["wayland"], True)

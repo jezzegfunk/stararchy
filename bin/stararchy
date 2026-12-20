@@ -284,13 +284,25 @@ def install_mouse_hold():
         lua(MOUSE_HOLD % (GAME_LUA, names))
 
 
-def install_rules(workspace):
+def game_rule(wayland):
+    """Through XWayland the game is made fullscreen, and Wine follows. Wine's Wayland driver
+    keeps the loading screen at its own size and a stale title bar on the game, so there the
+    game asks for fullscreen itself once it goes borderless, and the loading screen floats."""
+    if wayland:
+        return 'float = true, center = true, ["hyprbars:no_bar"] = true'
+    return "fullscreen = true"
+
+
+def install_rules(workspace, wayland=False):
     """Window rules that live in Hyprland's memory only. A config reload drops them.
     The launcher draws its own title bar, so it goes without Omarchy's, as browsers do."""
-    if run("hyprctl", "repl", "return tostring(_G.stararchy_rules ~= nil)") == "true":
+    mode = "wayland" if wayland else "x11"
+    if run("hyprctl", "repl", "return tostring(_G.stararchy_rules_mode)") == mode:
         return
-    lua(f'''_G.stararchy_rules = {{
-      hl.window_rule({{ match = {{ class = "{GAME_CLASS}" }}, workspace = "{workspace}", fullscreen = true, tag = "+game" }}),
+    remove_rules()
+    lua(f'''_G.stararchy_rules_mode = "{mode}"
+    _G.stararchy_rules = {{
+      hl.window_rule({{ match = {{ class = "{GAME_CLASS}" }}, workspace = "{workspace}", {game_rule(wayland)}, tag = "+game" }}),
       hl.window_rule({{ match = {{ class = "{LAUNCHER_CLASS}" }}, workspace = "{workspace}", ["hyprbars:no_bar"] = true }}),
       hl.window_rule({{ match = {{ title = "{TRAY_TITLE}" }}, workspace = "special:{TRAY_WORKSPACE} silent", no_initial_focus = true, focus_on_activate = false }}),
     }}''')
@@ -327,7 +339,7 @@ def tuck_launcher(workspace, tucked):
 
 def remove_rules():
     lua("if _G.stararchy_mouse then _G.stararchy_mouse.stop(); _G.stararchy_mouse = nil end")
-    lua("for _, rule in ipairs(_G.stararchy_rules or {}) do rule:set_enabled(false) end; _G.stararchy_rules = nil")
+    lua("for _, rule in ipairs(_G.stararchy_rules or {}) do rule:set_enabled(false) end; _G.stararchy_rules = nil; _G.stararchy_rules_mode = nil")
 
 
 def get_vrr():
@@ -519,7 +531,7 @@ def supervise():
     log, presence, ticks, started, tucked = None, Presence(), 0, time.monotonic(), set()
     try:
         set_status("launcher")
-        install_rules(workspace)
+        install_rules(workspace, config.get("wayland") is True)
         focus_workspace(workspace)
         # sc-launch.sh stops every Wine process of the prefix, so leave a running one alone.
         if not processes(config["prefix"]):
@@ -546,7 +558,7 @@ def supervise():
                 break
             ticks += 1
             if ticks % 5 == 0:  # a Hyprland config reload resets both
-                install_rules(workspace)
+                install_rules(workspace, config.get("wayland") is True)
                 if log and config["vrr"] and get_vrr() == 0:
                     set_vrr(2)
             time.sleep(TICK)
