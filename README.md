@@ -136,6 +136,10 @@ movement that turns the game's camera.
 
 - [x] Game mode and live bar status
 - [x] Mouse hold on multi-monitor setups
+- [x] Wine's Wayland driver by default, fixing input after switching workspaces
+- [x] Launcher with a single title bar that steps aside during play and comes back from the tray
+- [x] NVIDIA Smooth Motion (experimental)
+- [x] `stararchy doctor` setup checks
 - [ ] Runner comparison: XWayland, Wine Wayland and GE-Proton, with frame times
 - [ ] HDR
 - [ ] Update guard: snapshot the prefix, roll back with one key
