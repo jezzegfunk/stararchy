@@ -19,6 +19,7 @@ STATUS, SAVED, LOCK = STATE / "status.json", STATE / "saved.json", STATE / "lock
 GAME_CLASS = r"^starcitizen\\.exe$"
 GAME_LUA = "^starcitizen%.exe$"  # the same as a Lua pattern
 LAUNCHER_CLASS = r"^rsi launcher\\.exe$"
+LAUNCHER_EXE = r"C:\Program Files\Roberts Space Industries\RSI Launcher\RSI Launcher.exe"
 TRAY_TITLE = "^Wine System Tray$"
 TRAY_WORKSPACE = "stararchy-tray"
 LAUNCH_TIMEOUT = 120  # seconds for the launcher to appear
@@ -61,7 +62,7 @@ def default_prefix():
 
 def load_config():
     config = {"prefix": default_prefix(), "channel": "LIVE", "workspace": "", "vrr": True,
-              "smooth_motion": False}
+              "smooth_motion": False, "wayland": True}
     if CONFIG.exists():
         config.update(tomllib.loads(CONFIG.read_text()))
     config["prefix"] = Path(config["prefix"]).expanduser()
@@ -80,6 +81,9 @@ def launch_env(config):
     if config["smooth_motion"] is True:
         # NVIDIA's documented switch. The game may still turn the layer off; that is its call.
         env["NVPRESENT_ENABLE_SMOOTH_MOTION"] = "1"
+    if config.get("wayland") is True:
+        # Without an X display, Wine uses its own Wayland driver instead of XWayland.
+        env.pop("DISPLAY", None)
     return env
 
 
@@ -412,7 +416,8 @@ WINE_SETTINGS = (
 
 def wine_settings(config):
     for key, values, backup in WINE_SETTINGS:
-        if backup == "wine-launcher.json" and config["smooth_motion"] is True:
+        # Not with Wine's Wayland driver, where Wine's own Direct3D can't start.
+        if backup == "wine-launcher.json" and config["smooth_motion"] is True and config.get("wayland") is not True:
             values = dict.fromkeys(NO_VULKAN, "builtin")
         yield key, values, backup
 
@@ -586,7 +591,17 @@ def focus():
         if any(plain(pattern).search(w["class"]) for w in hypr_json("clients") or []):
             lua(f'hl.dispatch(hl.dsp.focus({{ window = "class:{pattern}" }}))')
             return
-    # The launcher can hide in Wine's tray, whose window is kept out of sight.
+    # Closed to Wine's tray: starting it again shows the open launcher, as a shortcut
+    # does on Windows. Not through sc-launch.sh, which stops everything in the prefix.
+    config = load_config()
+    wine = wine_folder(config["prefix"])
+    if "launcher" in processes(config["prefix"]) and wine and os.access(wine / "wine", os.X_OK):
+        env = {**launch_env(config), "WINEPREFIX": str(config["prefix"]), "WINEDEBUG": "-all",
+               "WINEDLLOVERRIDES": "winemenubuilder.exe=d"}
+        subprocess.Popen([str(wine / "wine"), LAUNCHER_EXE], env=env, start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    # Otherwise the tray itself, whose window is kept out of sight.
     if (read_json(STATUS) or {}).get("state") == "launcher":
         lua(f'hl.dispatch(hl.dsp.workspace.toggle_special("{TRAY_WORKSPACE}"))')
 

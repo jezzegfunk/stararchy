@@ -127,6 +127,15 @@ class WineSettings(unittest.TestCase):
             self.assertNotIn(name, sa.launch_env({"smooth_motion": False}))
             self.assertEqual(sa.launch_env({"smooth_motion": True})[name], "1")
 
+    def test_wayland_drops_the_x_display(self):
+        with unittest.mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+            self.assertEqual(sa.launch_env({"smooth_motion": False, "wayland": False})["DISPLAY"], ":0")
+            self.assertNotIn("DISPLAY", sa.launch_env({"smooth_motion": False, "wayland": True}))
+
+    def test_wayland_is_the_default(self):
+        with unittest.mock.patch.object(sa, "CONFIG", Path("/nonexistent/config.toml")):
+            self.assertIs(sa.load_config()["wayland"], True)
+
     def test_launcher_avoids_dxvk_only_with_smooth_motion(self):
         with tempfile.TemporaryDirectory() as folder, \
                 unittest.mock.patch.object(sa, "STATE", Path(folder)), \

@@ -26,6 +26,7 @@ solved, and this project builds on their work.
   stay-awake on, night light off.
 - **Shows live status in the bar:** loading, main menu, joining, in the 'verse,
   disconnected. Click it to jump to the game.
+- **Runs on Wayland natively**, through Wine's own Wayland driver instead of XWayland.
 - **Tidies Wine's rough edges:** no stray white tray window, no white launcher frame.
 - **Puts the desktop back** when the game exits, even after a crash.
 
@@ -71,7 +72,13 @@ channel = "LIVE"                 # or "PTU"
 workspace = "6"                  # default: the last workspace bound to your fastest monitor, or 6
 vrr = true                       # set to false if your display flickers
 smooth_motion = false            # experimental, see below
+wayland = true                   # set to false to run through XWayland instead
 ```
+
+`wayland` runs the game and launcher with Wine's Wayland driver, so they talk to
+Hyprland directly. Through XWayland, the inventory could show a dragged item twice
+after you switched workspaces and back. Set it to false if the game opens on the
+wrong monitor or won't start.
 
 `smooth_motion` asks the NVIDIA driver to generate extra frames (RTX 40 and newer).
 Star Citizen has no frame generation of its own. The game may block it, Stararchy
@@ -84,6 +91,8 @@ Start with `stararchy doctor`.
 - **The mouse reaches another monitor.** That monitor needs its own rule in
   `~/.config/hypr/monitors.lua`, which Omarchy doesn't add by default.
   `stararchy doctor` prints the exact line to add.
+- **The launcher is gone but still running** (it went to the tray). Press the key
+  or click the dock icon again to bring it back.
 - **The desktop is stuck in game mode, or the mouse acts up.** Run
   `stararchy restore`.
 - **The game did not start.** Look in `sc-launch.log` in your Star Citizen folder.
@@ -109,9 +118,9 @@ It backs up the two config files before changing them.
 
 On the first launch it also changes settings in the game's Wine prefix: dark colors
 for window frames, and `UseTakeFocus=N` for the game, the usual advice for input
-lost after switching windows. With `smooth_motion` on, the launcher (not the game) also
-draws with Wine's own Direct3D instead of DXVK, because it otherwise crashes when it
-quits. These stay until you uninstall, which restores the originals.
+lost after switching windows. With `smooth_motion` on and `wayland` off, the launcher
+(not the game) also draws with Wine's own Direct3D instead of DXVK, because it
+otherwise crashes when it quits. These stay until you uninstall, which restores the originals.
 
 While you play, window rules and monitor positions change in Hyprland's memory only.
 
