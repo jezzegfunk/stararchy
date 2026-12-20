@@ -1,0 +1,12 @@
+{
+  "state.launcher": "Launcher",
+  "state.starting": "Starting",
+  "state.loading": "Loading",
+  "state.menu": "Main menu",
+  "state.joining": "Joining",
+  "state.playing": "In the 'verse",
+  "state.disconnected": "Disconnected",
+  "state.quitting": "Quitting",
+  "tooltip": "Star Citizen",
+  "tooltip.shard": "Star Citizen on %1"
+}

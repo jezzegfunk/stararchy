@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "jezzegfunk.stararchy",
+  "name": "Stararchy",
+  "version": "0.1.0",
+  "author": "jezzegfunk",
+  "description": "Live Star Citizen status in the bar while the game runs",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Star Citizen",
+    "description": "Live Star Citizen status in the bar while the game runs",
+    "category": "Games",
+    "allowMultiple": false,
+    "defaultSection": "centerBegin"
+  }
+}

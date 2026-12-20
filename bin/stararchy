@@ -1,0 +1,658 @@
+#!/usr/bin/python3
+"""Star Citizen as part of the Omarchy desktop. See README.md."""
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("STARARCHY_CONFIG", HOME / ".config/stararchy/config.toml"))
+STATE = Path(os.environ.get("STARARCHY_STATE", HOME / ".local/state/stararchy"))
+STATUS, SAVED, LOCK = STATE / "status.json", STATE / "saved.json", STATE / "lock"
+
+GAME_CLASS = r"^starcitizen\\.exe$"
+GAME_LUA = "^starcitizen%.exe$"  # the same as a Lua pattern
+LAUNCHER_CLASS = r"^rsi launcher\\.exe$"
+TRAY_TITLE = "^Wine System Tray$"
+TRAY_WORKSPACE = "stararchy-tray"
+LAUNCH_TIMEOUT = 120  # seconds for the launcher to appear
+GONE_AFTER = 5  # seconds without a process before it counts as closed
+TICK = 1.0
+MONITOR_RULES = HOME / ".config/hypr/monitors.lua"
+PANEL_RULES = HOME / ".local/state/omarchy/monitors/settings"
+LUG_PREFIX = HOME / ".config/starcitizen-lug/winedir.conf"  # where LUG Helper put the game
+
+
+def run(*cmd):
+    """Run a desktop command; a missing or failing one must never end the session."""
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return done.stdout.strip() if done.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def default_prefix():
+    try:
+        return LUG_PREFIX.read_text().strip() or "~/Games/star-citizen"
+    except OSError:
+        return "~/Games/star-citizen"
+
+
+def load_config():
+    config = {"prefix": default_prefix(), "channel": "LIVE", "workspace": "", "vrr": True,
+              "smooth_motion": False}
+    if CONFIG.exists():
+        config.update(tomllib.loads(CONFIG.read_text()))
+    config["prefix"] = Path(config["prefix"]).expanduser()
+    config["workspace"] = str(config["workspace"])
+    if not re.fullmatch(r"[\w:-]*", config["workspace"]):
+        raise ValueError("workspace may only contain letters, digits, ':', '_' and '-'")
+    return config
+
+
+def game_folder(config):
+    return (config["prefix"] / "drive_c/Program Files/Roberts Space Industries/StarCitizen" / config["channel"])
+
+
+def launch_env(config):
+    env = dict(os.environ)
+    if config["smooth_motion"] is True:
+        # NVIDIA's documented switch. The game may still turn the layer off; that is its call.
+        env["NVPRESENT_ENABLE_SMOOTH_MOTION"] = "1"
+    return env
+
+
+# ---------------------------------------------------------------- game log
+
+class GameLog:
+    """Turns Game.log into one of: starting loading menu joining playing disconnected quitting."""
+
+    CLOSED = re.compile(r"> Loading screen for .* closed after ")
+    MODE = re.compile(r"> Loading GameModeRecord='(\w+)'")
+    SHARD = re.compile(r"<Join PU>.* shard\[(\w{1,64})\]")
+    DROPPED = re.compile(r'<Channel Disconnected> .*?reason="([^"]*)"')
+
+    def __init__(self, path, since):
+        self.path, self.since = path, since
+        self.file = None
+        self.buffer = b""
+        self.reset()
+
+    def reset(self):
+        self.state, self.shard, self.target = "starting", "", "menu"
+
+    def feed(self, line):
+        if "{Join PU}" in line:
+            self.state, self.target = "joining", "playing"
+        elif match := self.SHARD.search(line):
+            self.shard = match[1]
+        elif match := self.MODE.search(line):
+            self.target = "menu" if match[1] == "SC_Frontend" else "playing"
+        elif "[CSessionManager::RequestFrontEnd] Started" in line:
+            self.target, self.shard = "menu", ""
+            if self.state != "disconnected":
+                self.state = "loading"
+        elif self.CLOSED.search(line):
+            self.state = self.target
+        elif match := self.DROPPED.search(line):
+            expected = match[1] == "DisconnectLight" or "Player requested" in match[1]
+            if not expected and self.state in ("joining", "playing"):
+                self.state, self.shard = "disconnected", ""
+        elif "<SystemQuit>" in line:
+            self.state = "quitting"
+
+    def poll(self):
+        """Read what is new. A log older than this launch belongs to the last session."""
+        try:
+            stat = self.path.stat()
+            if self.file:
+                mine = os.fstat(self.file.fileno())
+                if mine.st_ino != stat.st_ino or stat.st_size < self.file.tell():
+                    self.file.close()
+                    self.file, self.buffer = None, b""
+                    self.reset()
+            if not self.file:
+                if stat.st_mtime < self.since:
+                    return
+                self.file = open(self.path, "rb")
+            while chunk := self.file.read(1 << 20):
+                *lines, self.buffer = (self.buffer + chunk).split(b"\n")
+                for line in lines:
+                    self.feed(line.decode("utf-8", "replace"))
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- processes
+
+EXE = re.compile(rb"(?:^|[\\/\0])(StarCitizen(?:_Launcher)?|RSI Launcher)\.exe(?:\0|$)", re.IGNORECASE)
+
+
+def program(cmdline):
+    """"game", "launcher" or None. Names in /proc/*/comm won't do: Electron renames its own."""
+    match = EXE.search(cmdline)
+    return match and ("launcher" if match[1].lower() == b"rsi launcher" else "game")
+
+
+def processes(prefix):
+    """Which of "game" and "launcher" run in this Wine prefix."""
+    found = set()
+    wanted = b"WINEPREFIX=" + os.fsencode(prefix)
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            kind = program((proc / "cmdline").read_bytes())
+            if kind and wanted in (proc / "environ").read_bytes().split(b"\0"):
+                found.add(kind)
+        except OSError:
+            continue
+    return found
+
+
+class Presence:
+    """Process state that ignores gaps, such as one program handing over to the next."""
+
+    def __init__(self):
+        self.last = {}
+
+    def update(self, found, now):
+        for kind in found:
+            self.last[kind] = now
+        return {kind for kind, seen in self.last.items() if now - seen < GONE_AFTER}
+
+
+# ---------------------------------------------------------------- desktop
+
+def lua(code):
+    return run("hyprctl", "eval", code)
+
+
+def hypr_json(*args):
+    try:
+        return json.loads(run("hyprctl", "-j", *args))
+    except ValueError:
+        return None
+
+
+def pick_workspace(monitors, rules):
+    """The last numbered workspace bound to the fastest monitor."""
+    if not monitors:
+        return "6"
+    fastest = max(monitors, key=lambda m: (m.get("refreshRate", 0), m.get("width", 0)))["name"]
+    bound = [int(r["workspaceString"]) for r in rules or []
+             if r.get("monitor") == fastest and str(r.get("workspaceString", "")).isdigit()]
+    return str(max(bound)) if bound else "6"
+
+
+def focus_workspace(name):
+    lua(f'hl.dispatch(hl.dsp.focus({{ workspace = "{name}" }}))')
+
+
+# Keeps the mouse on the game's monitor: while the fullscreen game has the focus, the other
+# monitors sit far away in Hyprland's layout, so there is nothing next to the game's edge to
+# move onto. They go back the moment anything else has the focus. Windows move along with
+# their monitor, and X11 apps, the game included, see no change.
+# Hyprland's confine_pointer rule is no substitute: it can zero the raw movement that the
+# game turns the camera with. Wine's GrabFullscreen did not hold the pointer at all.
+MOUSE_HOLD = """
+local FAR, GAME, MOVABLE = 10000, "%s", { %s }
+local home, held, events = {}, false, {}
+local function place(name, spot)
+  hl.monitor({ output = name, position = string.format("%%dx%%d", spot.x, spot.y) })
+end
+local function hold(window)
+  held = true
+  for _, monitor in ipairs(hl.get_monitors()) do
+    local name = monitor.name
+    if MOVABLE[name] and not monitor.is_mirror and name ~= window.monitor.name and monitor.y < FAR / 2 then
+      home[name] = { x = monitor.x, y = monitor.y }
+      place(name, { x = monitor.x, y = monitor.y + FAR })
+    end
+  end
+end
+local function release()
+  if not held then return end
+  held = false
+  local pointer = hl.get_cursor_pos()
+  for name, spot in pairs(home) do place(name, spot) end
+  home = {}
+  if pointer and pointer.y >= FAR / 2 then  -- it is on a monitor that is about to move back
+    local back
+    back = hl.on("monitor.layout_changed", function()
+      back:remove()
+      hl.dispatch(hl.dsp.cursor.move({ x = pointer.x, y = pointer.y - FAR }))
+    end)
+  end
+end
+local function update()
+  local window = hl.get_active_window()
+  if window and window.monitor and window.class:match(GAME) and window.fullscreen == 2 then hold(window) else release() end
+end
+for _, event in ipairs({ "window.active", "window.fullscreen", "window.destroy", "workspace.active", "monitor.focused", "monitor.added" }) do
+  events[#events + 1] = hl.on(event, update)
+end
+_G.stararchy_mouse = { stop = function()
+  for _, event in ipairs(events) do event:remove() end
+  release()
+end }
+update()
+"""
+
+
+def movable_monitors(monitors):
+    """Monitors with a rule under their own name. Only those can move without losing their mode."""
+    def read(path):
+        try:
+            return path.read_text()
+        except OSError:
+            return ""
+    named = set(re.findall(r'^(?!\s*--).*?\boutput\s*=\s*"([\w-]+)"', read(MONITOR_RULES), re.MULTILINE))
+    panel = read(PANEL_RULES)
+    return [m["name"] for m in monitors or []
+            if m["name"] in named or m.get("model") and m["model"] in panel]
+
+
+def install_mouse_hold():
+    names = ", ".join(f'["{name}"] = true' for name in movable_monitors(hypr_json("monitors")))
+    if names:
+        lua(MOUSE_HOLD % (GAME_LUA, names))
+
+
+def install_rules(workspace):
+    """Window rules that live in Hyprland's memory only. A config reload drops them."""
+    if run("hyprctl", "repl", "return tostring(_G.stararchy_rules ~= nil)") == "true":
+        return
+    lua(f'''_G.stararchy_rules = {{
+      hl.window_rule({{ match = {{ class = "{GAME_CLASS}" }}, workspace = "{workspace}", fullscreen = true, tag = "+game" }}),
+      hl.window_rule({{ match = {{ class = "{LAUNCHER_CLASS}" }}, workspace = "{workspace}" }}),
+      hl.window_rule({{ match = {{ title = "{TRAY_TITLE}" }}, workspace = "special:{TRAY_WORKSPACE} silent", no_initial_focus = true, focus_on_activate = false }}),
+    }}''')
+    install_mouse_hold()
+
+
+def remove_rules():
+    lua("if _G.stararchy_mouse then _G.stararchy_mouse.stop(); _G.stararchy_mouse = nil end")
+    lua("for _, rule in ipairs(_G.stararchy_rules or {}) do rule:set_enabled(false) end; _G.stararchy_rules = nil")
+
+
+def get_vrr():
+    value = run("hyprctl", "repl", 'return tostring(hl.get_config("misc.vrr"))')
+    return int(value) if value.isdigit() else None
+
+
+def set_vrr(value):
+    lua(f"hl.config({{ misc = {{ vrr = {int(value)} }} }})")
+
+
+def nightlight_on():
+    try:
+        return json.loads(run("omarchy-toggle-nightlight", "--status"))["enabled"]
+    except (ValueError, KeyError):
+        return False
+
+
+def engage(config):
+    """Save the desktop's settings, then switch it to game mode."""
+    if not SAVED.exists():  # one left by a crash holds the real originals
+        write_json(SAVED, {
+            "dnd": run("omarchy-shell", "notifications", "isDnd"),
+            "awake": '"enabled":true' in run("omarchy-toggle-idle", "status"),
+            "nightlight": nightlight_on(),
+            "vrr": get_vrr() if config["vrr"] else None,
+        })
+    run("omarchy-shell", "notifications", "setDnd", "on")
+    run("omarchy-toggle-idle", "stay-awake")
+    if nightlight_on():
+        run("omarchy-toggle-nightlight")
+    if config["vrr"]:
+        set_vrr(2)  # fullscreen windows only
+
+
+def disengage():
+    saved = read_json(SAVED)
+    if saved:
+        if saved.get("dnd") in ("on", "off"):
+            run("omarchy-shell", "notifications", "setDnd", saved["dnd"])
+        if not saved.get("awake"):
+            run("omarchy-toggle-idle", "allow-idle")
+        if saved.get("nightlight") and not nightlight_on():
+            run("omarchy-toggle-nightlight")
+        if isinstance(saved.get("vrr"), int):
+            set_vrr(saved["vrr"])
+    SAVED.unlink(missing_ok=True)
+
+
+def set_status(state, shard=""):
+    current = read_json(STATUS) or {}
+    if (current.get("state"), current.get("shard")) != (state, shard):
+        write_json(STATUS, {"state": state, "shard": shard, "since": int(time.time())})
+
+
+# ---------------------------------------------------------------- Wine settings
+
+# Wine draws a Windows-classic 3D frame around the launcher, which shows as a white
+# edge. Its colors are shared with Wine's own dialogs, so those go dark as a whole.
+NAVY, DEEP, LIGHT, MUTED = "15 44 62", "10 29 40", "222 232 238", "130 150 162"
+COLORS = {
+    **dict.fromkeys(("ActiveBorder", "InactiveBorder", "ButtonHilight", "ButtonLight", "ButtonShadow",
+                     "ButtonDkShadow", "ButtonFace", "ButtonAlternateFace", "Menu", "MenuBar", "Scrollbar"), NAVY),
+    **dict.fromkeys(("Window", "InfoWindow"), DEEP),
+    **dict.fromkeys(("ButtonText", "WindowText", "MenuText", "InfoText"), LIGHT),
+    "GrayText": MUTED,
+}
+
+# Mouse handling, for the game only.
+# UseTakeFocus: take the focus given after a workspace switch instead of negotiating it.
+#   https://wiki.starcitizen-lug.org/Troubleshooting/mouse-keyboard-issues
+MOUSE = {"UseTakeFocus": "N"}
+
+# With NVIDIA's Smooth Motion loaded, the launcher crashes whenever it quits. The game
+# inherits the switch from the launcher, so it can't just be left out there. Instead the
+# launcher alone draws with Wine's own Direct3D rather than DXVK. Tested: no more crashes.
+NO_VULKAN = ("d3d11", "dxgi")
+
+# (registry key under HKEY_CURRENT_USER, values, where the originals are kept)
+WINE_SETTINGS = (
+    (r"Control Panel\Colors", COLORS, "wine-colors.json"),
+    (r"Software\Wine\AppDefaults\starcitizen.exe\X11 Driver", MOUSE, "wine-focus.json"),
+    (r"Software\Wine\AppDefaults\RSI Launcher.exe\DllOverrides", dict.fromkeys(NO_VULKAN), "wine-launcher.json"),
+)
+
+
+def wine_settings(config):
+    for key, values, backup in WINE_SETTINGS:
+        if backup == "wine-launcher.json" and config["smooth_motion"] is True:
+            values = dict.fromkeys(NO_VULKAN, "builtin")
+        yield key, values, backup
+
+
+def read_values(user_reg, key):
+    """The string values under one key of a prefix's user.reg."""
+    header = re.escape("[" + key.replace("\\", "\\\\") + "]")
+    section = re.search(rf"^{header}[^\n]*\n(.*?)(?=^\[|\Z)", user_reg, re.MULTILINE | re.DOTALL)
+    return dict(re.findall(r'^"(\w+)"="([^"]*)"', section[1], re.MULTILINE)) if section else {}
+
+
+def wine_folder(prefix):
+    """The runner that LUG Helper's launch script uses, or None."""
+    try:
+        script = (prefix / "sc-launch.sh").read_text()
+    except OSError:
+        return None
+    match = re.search(r'^\s*export wine_path="?([^"\n]+)"?', script, re.MULTILINE)
+    return Path(match[1]) if match else None
+
+
+def write_values(prefix, changes):
+    """Set {key: {name: value}} through the prefix's own Wine; None removes a value. Nothing may be running in it."""
+    wine = wine_folder(prefix)
+    if not wine:
+        return False
+    lines = ["REGEDIT4", ""]
+    for key, values in changes.items():
+        lines.append(f"[HKEY_CURRENT_USER\\{key}]")
+        lines += [f'"{name}"=' + ("-" if value is None else f'"{value}"') for name, value in values.items()]
+        lines.append("")
+    reg = STATE / "settings.reg"
+    reg.write_text("\r\n".join(lines))
+    env = {**os.environ, "WINEPREFIX": str(prefix), "WINEDEBUG": "-all", "WINEDLLOVERRIDES": "winemenubuilder.exe=d"}
+    try:
+        for command in ([wine / "wine", "regedit", "/S", reg], [wine / "wineserver", "-w"]):
+            subprocess.run(command, env=env, timeout=30, check=True, capture_output=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        reg.unlink(missing_ok=True)
+
+
+def apply_wine_settings(config):
+    prefix = config["prefix"]
+    try:
+        user_reg = (prefix / "user.reg").read_text("utf-8", "replace")
+    except OSError:
+        return
+    changes = {}
+    for key, wanted, backup in wine_settings(config):
+        now = read_values(user_reg, key)
+        if any(now.get(name) != value for name, value in wanted.items()):
+            # An earlier version may have saved fewer values; what it saved is the original.
+            write_json(STATE / backup, {name: now.get(name) for name in wanted} | (read_json(STATE / backup) or {}))
+            changes[key] = wanted
+    if changes:
+        write_values(prefix, changes)
+
+
+def undo_wine_settings():
+    prefix = load_config()["prefix"]
+    originals = {key: saved for key, _, backup in WINE_SETTINGS if (saved := read_json(STATE / backup))}
+    if originals and prefix.is_dir():
+        if processes(prefix):
+            sys.exit("Quit the RSI Launcher first, so its Wine settings can be restored.")
+        if not write_values(prefix, originals):
+            sys.exit(f"Could not restore the Wine settings. The originals are in {STATE}.")
+    for _, _, backup in WINE_SETTINGS:
+        (STATE / backup).unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- commands
+
+def take_lock():
+    """The session lock, or None while another session holds it."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except BlockingIOError:
+        lock.close()
+        return None
+
+
+def supervise():
+    """Runs as a user service for as long as the launcher or the game does."""
+    config = load_config()
+    lock = take_lock()
+    if not lock:
+        return
+    disengage()  # whatever a crashed session left behind
+    launch = config["prefix"] / "sc-launch.sh"
+    workspace = config["workspace"] or pick_workspace(hypr_json("monitors"), hypr_json("workspacerules"))
+    log_path = game_folder(config) / "Game.log"
+    came_from = (hypr_json("activeworkspace") or {}).get("name", "")
+    log, presence, ticks, started = None, Presence(), 0, time.monotonic()
+    try:
+        set_status("launcher")
+        install_rules(workspace)
+        focus_workspace(workspace)
+        # sc-launch.sh stops every Wine process of the prefix, so leave a running one alone.
+        if not processes(config["prefix"]):
+            apply_wine_settings(config)
+            # Its own scope, so the game outlives this service if the service dies.
+            subprocess.Popen(["uwsm-app", "--", str(launch)], start_new_session=True, env=launch_env(config),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        while True:
+            now = time.monotonic()
+            alive = presence.update(processes(config["prefix"]), now)
+            game = "game" in alive
+            if game and not log:
+                engage(config)
+                log = GameLog(log_path, time.time() - 5)
+            elif log and not game:
+                disengage()
+                log = None
+                set_status("launcher")
+            if log:
+                log.poll()
+                set_status(log.state, log.shard)
+            if not alive and (presence.last or now - started > LAUNCH_TIMEOUT):
+                break
+            ticks += 1
+            if ticks % 5 == 0:  # a Hyprland config reload resets both
+                install_rules(workspace)
+                if log and config["vrr"] and get_vrr() == 0:
+                    set_vrr(2)
+            time.sleep(TICK)
+        if not presence.last:
+            run("omarchy-notification-send", "-u", "critical", "Star Citizen did not start",
+                f"See {config['prefix']}/sc-launch.log")
+    finally:
+        cleanup()
+        # Return only if still on the game's workspace; never pull someone off another one.
+        if came_from and (hypr_json("activeworkspace") or {}).get("name") == workspace:
+            if re.fullmatch(r"[\w:-]+", came_from):
+                focus_workspace(came_from)
+
+
+def cleanup():
+    disengage()
+    remove_rules()
+    set_status("off")
+
+
+def play():
+    config = load_config()
+    if not os.access(config["prefix"] / "sc-launch.sh", os.X_OK):
+        message = f"No sc-launch.sh in {config['prefix']}"
+        run("omarchy-notification-send", "-u", "critical", "Star Citizen not found", message)
+        sys.exit(message)
+    lock = take_lock()
+    if not lock:
+        return focus()
+    lock.close()
+    me = os.path.realpath(__file__)
+    passed = [f"--setenv={name}" for name in
+              ("DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "OMARCHY_PATH", "PATH",
+               "STARARCHY_CONFIG", "STARARCHY_STATE") if name in os.environ]
+    # ExecStopPost restores the desktop even if the supervisor is killed.
+    sys.exit(subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--unit=stararchy", *passed,
+                             f"--property=ExecStopPost={me} _cleanup", me, "_supervise"]).returncode)
+
+
+def focus():
+    for pattern in (GAME_CLASS, LAUNCHER_CLASS):
+        if any(re.search(pattern.replace("\\\\", "\\"), w["class"]) for w in hypr_json("clients") or []):
+            lua(f'hl.dispatch(hl.dsp.focus({{ window = "class:{pattern}" }}))')
+            return
+    # The launcher can hide in Wine's tray, whose window is kept out of sight.
+    if (read_json(STATUS) or {}).get("state") == "launcher":
+        lua(f'hl.dispatch(hl.dsp.workspace.toggle_special("{TRAY_WORKSPACE}"))')
+
+
+def restore(if_stale=False):
+    if if_stale:
+        lock = take_lock()
+        if not lock or (read_json(STATUS) or {}).get("state", "off") == "off" and not SAVED.exists():
+            return
+    else:  # or a running session would put its rules back
+        run("systemctl", "--user", "stop", "--no-block", "stararchy")
+    cleanup()
+
+
+def status(as_json):
+    data = read_json(STATUS) or {"state": "off", "shard": ""}
+    print(json.dumps(data) if as_json else " ".join(filter(None, (data["state"], data.get("shard")))))
+
+
+def monitor_line(m):
+    """A rule that keeps a monitor as it is now."""
+    turned = f', transform = {m["transform"]}' if m.get("transform") else ""
+    return (f'hl.monitor({{ output = "{m["name"]}", mode = "{m["width"]}x{m["height"]}@{m["refreshRate"]:.2f}", '
+            f'position = "{m["x"]}x{m["y"]}", scale = {m["scale"]:g}{turned} }})')
+
+
+def diagnose(config):
+    """Yields (level, message), where level is "ok", "note" or "problem"."""
+    prefix, shown = config["prefix"], str(config["prefix"]).replace(str(HOME), "~", 1)
+    if not os.access(prefix / "sc-launch.sh", os.X_OK):
+        yield "problem", (f"No sc-launch.sh in {shown}. Install Star Citizen with LUG Helper, "
+                          "or set prefix in ~/.config/stararchy/config.toml.")
+        return
+    yield "ok", f"Star Citizen prefix: {shown}"
+    wine = wine_folder(prefix)
+    if wine and os.access(wine / "wine", os.X_OK):
+        yield "ok", f"Wine runner: {wine.parent.name}"
+    else:
+        yield "problem", "The Wine runner named in sc-launch.sh is missing. Pick one in LUG Helper."
+
+    folder = game_folder(config)
+    try:
+        log = (folder / "Game.log").read_text("utf-8", "replace")
+    except OSError:
+        log = ""
+    if not folder.is_dir():
+        yield "note", f"The {config['channel']} channel is not installed yet, or channel is set wrong."
+    elif not log:
+        yield "note", "No Game.log yet. Play once, then run this again to check DLSS."
+    elif "DLSS initialized successfully" in log:
+        yield "ok", "DLSS was on in the last session"
+    elif Path("/proc/driver/nvidia/version").exists():
+        yield "note", "DLSS was not on in the last session. Install DXVK-NVAPI with LUG Helper."
+
+    monitors = hypr_json("monitors")
+    if not monitors:
+        yield "problem", "Hyprland does not answer. Run this inside your Omarchy session."
+        return
+    workspace = config["workspace"] or pick_workspace(monitors, hypr_json("workspacerules"))
+    yield "ok", f"The game opens on workspace {workspace}"
+    if len(monitors) > 1:
+        movable = movable_monitors(monitors)
+        for m in monitors:
+            if m["name"] in movable:
+                yield "ok", f"{m['name']} has its own rule, so the mouse hold can use it"
+            else:
+                yield "note", (f"The mouse may wander onto {m['name']} while you play, unless the game is on it. "
+                               f"To prevent that, add this to ~/.config/hypr/monitors.lua:\n      {monitor_line(m)}")
+
+
+def doctor():
+    marks = {"ok": "ok     ", "note": "note   ", "problem": "PROBLEM"}
+    levels = []
+    for level, message in diagnose(load_config()):
+        levels.append(level)
+        print(f"{marks[level]} {message}")
+    sys.exit("problem" in levels)
+
+
+def main(args):
+    match args:
+        case ["play"]: play()
+        case ["focus"]: focus()
+        case ["restore"]: restore()
+        case ["restore", "--if-stale"]: restore(if_stale=True)
+        case ["doctor"]: doctor()
+        case ["status"]: status(False)
+        case ["status", "--json"]: status(True)
+        case ["_supervise"]: supervise()
+        case ["_cleanup"]: cleanup()
+        case ["_undo_wine"]: undo_wine_settings()
+        case _: sys.exit("Usage: stararchy play | focus | status [--json] | doctor | restore [--if-stale]")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (ValueError, tomllib.TOMLDecodeError) as error:
+        sys.exit(f"stararchy: {error}")
