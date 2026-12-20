@@ -24,6 +24,7 @@ TRAY_TITLE = "^Wine System Tray$"
 TRAY_WORKSPACE = "stararchy-tray"
 LAUNCH_TIMEOUT = 120  # seconds for the launcher to appear
 GONE_AFTER = 5  # seconds without a process before it counts as closed
+CLOSED_AFTER = 10  # seconds without a launcher window before the launcher counts as closed
 TICK = 1.0
 MONITOR_RULES = HOME / ".config/hypr/monitors.lua"
 PANEL_RULES = HOME / ".local/state/omarchy/monitors/settings"
@@ -330,9 +331,36 @@ def tuck_moves(clients, workspace, tucked):
     return moves
 
 
-def tuck_launcher(workspace, tucked):
+class LauncherWindow:
+    """Closing the launcher only sends it to Wine's tray, where it stays out of sight and keeps
+    the session going. Its window gone for a while, with no game, means it was closed."""
+
+    def __init__(self):
+        self.seen = None  # when there last was a launcher window, or the game
+
+    def closed(self, clients, alive, now):
+        if clients is None:  # Hyprland didn't answer
+            return False
+        window = any(plain(LAUNCHER_CLASS).search(c.get("class", "")) for c in clients)
+        if window or self.seen is not None and "game" in alive:
+            self.seen = now
+        if self.seen is None or "launcher" not in alive or now - self.seen < CLOSED_AFTER:
+            return False
+        self.seen = None
+        return True
+
+
+def stop_prefix(prefix):
+    """Ends every Wine process of the prefix."""
+    wine = wine_folder(prefix)
+    if wine and os.access(wine / "wineserver", os.X_OK):
+        env = {**os.environ, "WINEPREFIX": str(prefix), "WINEDEBUG": "-all"}
+        subprocess.run([str(wine / "wineserver"), "-k"], env=env, timeout=30, capture_output=True)
+
+
+def tuck_launcher(workspace, tucked, clients):
     """The game gets its workspace to itself."""
-    for address, target in tuck_moves(hypr_json("clients") or [], workspace, tucked):
+    for address, target in tuck_moves(clients or [], workspace, tucked):
         if re.fullmatch(r"0x[0-9a-f]+", address):
             lua(f'hl.dispatch(hl.dsp.window.move({{ workspace = "{target}", follow = false, window = "address:{address}" }}))')
 
@@ -529,6 +557,7 @@ def supervise():
     log_path = game_folder(config) / "Game.log"
     came_from = (hypr_json("activeworkspace") or {}).get("name", "")
     log, presence, ticks, started, tucked = None, Presence(), 0, time.monotonic(), set()
+    launcher = LauncherWindow()
     try:
         set_status("launcher")
         install_rules(workspace, config.get("wayland") is True)
@@ -550,7 +579,10 @@ def supervise():
                 disengage()
                 log = None
                 set_status("launcher")
-            tuck_launcher(workspace, tucked)
+            clients = hypr_json("clients")
+            tuck_launcher(workspace, tucked, clients)
+            if launcher.closed(clients, alive, now):
+                stop_prefix(config["prefix"])
             if log:
                 log.poll()
                 set_status(log.state, log.shard)

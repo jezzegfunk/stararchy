@@ -225,6 +225,19 @@ class Desktop(unittest.TestCase):
         self.assertEqual(sa.tuck_moves([client("0xa", "rsi launcher.exe", hidden)], "6", tucked), [("0xa", "6")])
         self.assertEqual(tucked, set())
 
+    def test_closing_the_launcher_ends_the_session(self):
+        window, game = [{"class": "rsi launcher.exe"}], [{"class": "starcitizen.exe"}]
+        both = {"launcher", "game"}
+        w = sa.LauncherWindow()
+        self.assertFalse(w.closed([], {"launcher"}, 0), "still starting, no window yet")
+        self.assertFalse(w.closed([], {"launcher"}, 60))
+        self.assertFalse(w.closed(window, {"launcher"}, 61))
+        self.assertFalse(w.closed(game, both, 100), "the game keeps it going")
+        self.assertFalse(w.closed(None, {"launcher"}, 200), "no answer from Hyprland")
+        self.assertFalse(w.closed([], {"launcher"}, 105), "the game just ended")
+        self.assertTrue(w.closed([], {"launcher"}, 110))
+        self.assertFalse(w.closed([], {"launcher"}, 130), "only once")
+
     def test_only_monitors_with_their_own_rule_move(self):
         with tempfile.TemporaryDirectory() as folder, \
                 unittest.mock.patch.object(sa, "MONITOR_RULES", Path(folder) / "monitors.lua"), \

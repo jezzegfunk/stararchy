@@ -91,8 +91,6 @@ Start with `stararchy doctor`.
 - **The mouse reaches another monitor.** That monitor needs its own rule in
   `~/.config/hypr/monitors.lua`, which Omarchy doesn't add by default.
   `stararchy doctor` prints the exact line to add.
-- **The launcher is gone but still running** (it went to the tray). Press the key
-  or click the dock icon again to bring it back.
 - **The desktop is stuck in game mode, or the mouse acts up.** Run
   `stararchy restore`.
 - **The game did not start.** Look in `sc-launch.log` in your Star Citizen folder.
@@ -137,7 +135,7 @@ movement that turns the game's camera.
 - [x] Game mode and live bar status
 - [x] Mouse hold on multi-monitor setups
 - [x] Wine's Wayland driver by default, fixing input after switching workspaces
-- [x] Launcher with a single title bar that steps aside during play and comes back from the tray
+- [x] Launcher with a single title bar that steps aside during play and quits when closed
 - [x] NVIDIA Smooth Motion (experimental)
 - [x] `stararchy doctor` setup checks
 - [ ] Runner comparison: XWayland, Wine Wayland and GE-Proton, with frame times
