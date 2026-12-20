@@ -197,6 +197,20 @@ class Desktop(unittest.TestCase):
         self.assertEqual(sa.pick_workspace(monitors, rules), "6")
         self.assertEqual(sa.pick_workspace([], None), "6")
 
+    def test_launcher_steps_aside_for_the_game(self):
+        hidden = "special:" + sa.TRAY_WORKSPACE
+        def client(address, cls, workspace):
+            return {"address": address, "class": cls, "workspace": {"name": workspace}}
+        launcher = client("0xa", "rsi launcher.exe", "6")
+        game = client("0xb", "starcitizen.exe", "6")
+        tucked = set()
+        self.assertEqual(sa.tuck_moves([launcher], "6", tucked), [])
+        self.assertEqual(sa.tuck_moves([launcher, game], "6", tucked), [("0xa", hidden)])
+        self.assertEqual(sa.tuck_moves([client("0xa", "rsi launcher.exe", hidden), game], "6", tucked), [])
+        self.assertEqual(sa.tuck_moves([launcher, game], "6", tucked), [], "brought back by hand, so it stays")
+        self.assertEqual(sa.tuck_moves([client("0xa", "rsi launcher.exe", hidden)], "6", tucked), [("0xa", "6")])
+        self.assertEqual(tucked, set())
+
     def test_only_monitors_with_their_own_rule_move(self):
         with tempfile.TemporaryDirectory() as folder, \
                 unittest.mock.patch.object(sa, "MONITOR_RULES", Path(folder) / "monitors.lua"), \

@@ -281,15 +281,44 @@ def install_mouse_hold():
 
 
 def install_rules(workspace):
-    """Window rules that live in Hyprland's memory only. A config reload drops them."""
+    """Window rules that live in Hyprland's memory only. A config reload drops them.
+    The launcher draws its own title bar, so it goes without Omarchy's, as browsers do."""
     if run("hyprctl", "repl", "return tostring(_G.stararchy_rules ~= nil)") == "true":
         return
     lua(f'''_G.stararchy_rules = {{
       hl.window_rule({{ match = {{ class = "{GAME_CLASS}" }}, workspace = "{workspace}", fullscreen = true, tag = "+game" }}),
-      hl.window_rule({{ match = {{ class = "{LAUNCHER_CLASS}" }}, workspace = "{workspace}" }}),
+      hl.window_rule({{ match = {{ class = "{LAUNCHER_CLASS}" }}, workspace = "{workspace}", ["hyprbars:no_bar"] = true }}),
       hl.window_rule({{ match = {{ title = "{TRAY_TITLE}" }}, workspace = "special:{TRAY_WORKSPACE} silent", no_initial_focus = true, focus_on_activate = false }}),
     }}''')
     install_mouse_hold()
+
+
+def plain(pattern):
+    return re.compile(pattern.replace("\\\\", "\\"))
+
+
+def tuck_moves(clients, workspace, tucked):
+    """Where launcher windows go: out of sight while the game has a window, back once it is gone.
+    tucked holds the launcher windows moved away; each moves once, so one brought back by hand stays."""
+    game = any(plain(GAME_CLASS).search(c.get("class", "")) for c in clients)
+    launchers = [c for c in clients if plain(LAUNCHER_CLASS).search(c.get("class", ""))]
+    hidden = "special:" + TRAY_WORKSPACE
+    if game:
+        moves = [(c["address"], hidden) for c in launchers
+                 if c["address"] not in tucked and c.get("workspace", {}).get("name") != hidden]
+        tucked.update(address for address, _ in moves)
+        return moves
+    moves = [(c["address"], workspace) for c in launchers
+             if c["address"] in tucked and c.get("workspace", {}).get("name") == hidden]
+    tucked.clear()
+    return moves
+
+
+def tuck_launcher(workspace, tucked):
+    """The game gets its workspace to itself."""
+    for address, target in tuck_moves(hypr_json("clients") or [], workspace, tucked):
+        if re.fullmatch(r"0x[0-9a-f]+", address):
+            lua(f'hl.dispatch(hl.dsp.window.move({{ workspace = "{target}", follow = false, window = "address:{address}" }}))')
 
 
 def remove_rules():
@@ -482,7 +511,7 @@ def supervise():
     workspace = config["workspace"] or pick_workspace(hypr_json("monitors"), hypr_json("workspacerules"))
     log_path = game_folder(config) / "Game.log"
     came_from = (hypr_json("activeworkspace") or {}).get("name", "")
-    log, presence, ticks, started = None, Presence(), 0, time.monotonic()
+    log, presence, ticks, started, tucked = None, Presence(), 0, time.monotonic(), set()
     try:
         set_status("launcher")
         install_rules(workspace)
@@ -504,6 +533,7 @@ def supervise():
                 disengage()
                 log = None
                 set_status("launcher")
+            tuck_launcher(workspace, tucked)
             if log:
                 log.poll()
                 set_status(log.state, log.shard)
@@ -553,7 +583,7 @@ def play():
 
 def focus():
     for pattern in (GAME_CLASS, LAUNCHER_CLASS):
-        if any(re.search(pattern.replace("\\\\", "\\"), w["class"]) for w in hypr_json("clients") or []):
+        if any(plain(pattern).search(w["class"]) for w in hypr_json("clients") or []):
             lua(f'hl.dispatch(hl.dsp.focus({{ window = "class:{pattern}" }}))')
             return
     # The launcher can hide in Wine's tray, whose window is kept out of sight.

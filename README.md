@@ -17,7 +17,9 @@ solved, and this project builds on their work.
 
 ## What it does
 
-- **Opens on its own workspace**, fullscreen, launcher included.
+- **Opens on its own workspace**, launcher included, with the game fullscreen.
+  The launcher steps out of sight while the game runs and comes back when it quits.
+- **Gives the launcher a single title bar**, its own. Move it with Super + drag.
 - **Keeps the mouse in the game** on multi-monitor setups, with the camera still
   working after you switch workspaces and back.
 - **Sets up the desktop for playing:** variable refresh rate, do-not-disturb and
