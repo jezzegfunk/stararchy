@@ -5,7 +5,7 @@ Star Citizen, as if it were made for [Omarchy](https://omarchy.org).
 One key launches the game, the desktop gets out of the way, the bar shows what the
 game is doing, and everything is back as it was when you quit.
 
-![The bar showing "In the 'verse"](docs/bar.png)
+![The RSI Launcher on its own workspace, with "Launcher" in the bar](docs/launcher.jpg)
 
 Stararchy doesn't install Star Citizen. The
 [Star Citizen Linux Users Group](https://github.com/starcitizen-lug) has that
